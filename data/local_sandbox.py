@@ -1,8 +1,11 @@
 # https://github.com/TIGER-AI-Lab/AceCoder/blob/main/data/inference/EvaluateInferencedCode.py
 
+import builtins
+import faulthandler
 import os
 import shutil
 import subprocess
+import sys
 import multiprocessing
 from multiprocessing import Pool, TimeoutError
 from typing import List, Optional
@@ -12,18 +15,20 @@ import numpy as np
 cwd = os.getcwd()
 cache_wd = cwd + "/cache"
 
-tmp_chmod = os.chmod
-tmp_fchmod = os.fchmod
-tmp_chdir = os.chdir
-tmp_rmdir = os.rmdir
-tmp_print = print
-tmp_rm_tree = shutil.rmtree
-tmp_unlink = os.unlink
-tmp_replace = os.replace
-tmp_getcwd = os.getcwd
-tmp_move = shutil.move
-tmp_popen = subprocess.Popen
-tmp_rename = os.rename
+# Everything reliability_guard() overrides. The guard runs inside the *training* process, so all of it
+# must be put back afterwards: e.g. a leftover `os.putenv = None` breaks every later `os.environ[...] = ...`
+# (accelerate's save_state does one), and a None entry in sys.modules breaks later imports.
+_MISSING = object()
+_GUARDED_ATTRS = {
+    builtins: ["exit", "quit", "print"],
+    os: ["system", "putenv", "remove", "removedirs", "rmdir", "fchdir", "setuid", "forkpty", "killpg",
+         "rename", "renames", "truncate", "replace", "unlink", "fchmod", "fchown", "chmod", "chown",
+         "chroot", "lchflags", "lchmod", "lchown", "getcwd", "chdir"],
+    shutil: ["rmtree", "move", "chown"],
+    subprocess: ["Popen"],
+}
+_GUARDED_MODULES = ["ipdb", "joblib", "resource", "psutil", "tkinter"]
+_originals = {(mod, name): getattr(mod, name, _MISSING) for mod, names in _GUARDED_ATTRS.items() for name in names}
 
 
 def run_single_test(func: str, test: str) -> int:
@@ -76,18 +81,21 @@ def get_successful_tests(
     if not should_execute(program=program, tests=tests):
         return [0] * test_length
 
+    saved_modules = {name: sys.modules.get(name, _MISSING) for name in _GUARDED_MODULES}
+    faulthandler_was_enabled = faulthandler.is_enabled()
     reliability_guard()
     results = []
 
-    with Pool(processes=num_workers) as pool:
-        async_results = [pool.apply_async(run_single_test, (program, test)) for test in tests]
-        for ar in async_results:
-            try:
-                results.append(ar.get(timeout=max_execution_time))
-            except TimeoutError:
-                results.append(0)
-
-    partial_undo_reliability_guard()
+    try:
+        with Pool(processes=num_workers) as pool:
+            async_results = [pool.apply_async(run_single_test, (program, test)) for test in tests]
+            for ar in async_results:
+                try:
+                    results.append(ar.get(timeout=max_execution_time))
+                except TimeoutError:
+                    results.append(0)
+    finally:
+        partial_undo_reliability_guard(saved_modules, faulthandler_was_enabled)
     return results
 
 
@@ -111,24 +119,22 @@ def should_execute(program: str, tests: List[str]) -> bool:
     return True
 
 
-def partial_undo_reliability_guard():
-    """Restore functions disabled by reliability_guard."""
-    import builtins
-
-    os.chmod = tmp_chmod
-    os.fchmod = tmp_fchmod
-    os.chdir = tmp_chdir
-    os.unlink = tmp_unlink
-    os.rmdir = tmp_rmdir
-    builtins.print = tmp_print
-
+def partial_undo_reliability_guard(saved_modules=None, faulthandler_was_enabled=False):
+    """Restore everything disabled by reliability_guard (it runs inside the training process)."""
+    for (mod, name), original in _originals.items():
+        if original is _MISSING:
+            if hasattr(mod, name):
+                delattr(mod, name)  # attribute the guard created, e.g. os.lchmod on Linux
+        else:
+            setattr(mod, name, original)
+    for name, module in (saved_modules or {}).items():
+        if module is _MISSING:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = module
+    if faulthandler_was_enabled:
+        faulthandler.enable()
     os.chdir(cwd)
-    shutil.rmtree = tmp_rm_tree
-    shutil.move = tmp_move
-    subprocess.Popen = tmp_popen
-    os.replace = tmp_replace
-    os.getcwd = tmp_getcwd
-    os.rename = tmp_rename
 
 
 def reliability_guard(maximum_memory_bytes: Optional[int] = None):

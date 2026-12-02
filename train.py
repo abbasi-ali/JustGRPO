@@ -207,6 +207,11 @@ def train(config: TrainConfig):
                     # --- Compute Loss ---
                     print(f"[Step {step+1}/{config.total_steps}] [Accum {accum_idx+1}/{config.grad_accumulation}] Computing loss...")
                     model.train()
+                    # The rollout above ran under no_grad inside this same autocast region, and autocast
+                    # caches bf16 copies of fp32 weights (e.g. PEFT's fp32 LoRA weights) without grad
+                    # history. Clear that cache, otherwise the loss below gets no gradient (LoRA crashes
+                    # with "element 0 of tensors does not require grad").
+                    torch.clear_autocast_cache()
                     for inputs in inputs_chunks:
                         logprob_loss(
                             model=model,
